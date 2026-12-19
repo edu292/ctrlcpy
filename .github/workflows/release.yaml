@@ -15,6 +15,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '26'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platforms;android-37.2 build-tools;37.0.0
+
+      - name: Build rumble.jar
+        run: |
+          sdkmanager "platforms;android-37.2" "build-tools;37.0.0"
+          javac --release 26 -cp "$ANDROID_HOME/platforms/android-37.2/android.jar" Rumble.java
+          "$ANDROID_HOME/build-tools/37.0.0/d8" Rumble.class --output rumble.jar
+
       - name: Set up NDK
         uses: nttld/setup-ndk@v1
         with:
@@ -34,6 +51,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ github.ref_name }}" ctrlcpy grabber \
+          gh release create "${{ github.ref_name }}" ctrlcpy grabber rumble.jar \
             --title "Release ${{ github.ref_name }}" \
             --generate-notes

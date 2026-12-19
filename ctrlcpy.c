@@ -1,10 +1,17 @@
+#include "io_utils.h"
 #include <fcntl.h>
+#include <linux/input.h>
 #include <linux/uinput.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/poll.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -18,53 +25,35 @@
 #endif
 
 constexpr char SOCKET_NAME[] = "ctrlcpy";
-constexpr char LOCAL_BIN[] = "grabber";
-constexpr char REMOTE_BIN[] = "/data/local/tmp/grabber";
+constexpr char REMOTE_PATH[] = "/data/local/tmp/ctrlcpy";
+constexpr char GRABBER[] = "grabber";
+constexpr char RUMBLE[] = "rumble.jar";
+constexpr size_t MAX_RUMBLE_EFFECTS = 16;
 
 static int uinput_fd = -1;
-static int data_sock = -1;
-static int grabber_proc_fd = -1;
+static int grabber_sock = -1;
+static int grabber_fd = -1;
+
+typedef struct {
+  uint16_t strong;
+  uint16_t weak;
+} Effect;
 
 void cleanup_and_exit([[maybe_unused]] int sig) {
-  if (data_sock >= 0) {
-    close(data_sock);
+  if (grabber_sock >= 0) {
+    close(grabber_sock);
   }
-  if (grabber_proc_fd >= 0) {
-    close(grabber_proc_fd);
+
+  if (grabber_fd >= 0) {
+    close(grabber_fd);
   }
+
   if (uinput_fd >= 0) {
     ioctl(uinput_fd, UI_DEV_DESTROY);
     close(uinput_fd);
   }
-  exit(0);
-}
 
-static bool read_all(int fd, void *buf, size_t len) {
-  size_t received = 0;
-  while (received < len) {
-    ssize_t n = read(fd, (char *)buf + received, len - received);
-    if (n <= 0) {
-      return false;
-    }
-
-    received += n;
-  }
-
-  return true;
-}
-
-static bool write_all(int fd, const void *buf, size_t len) {
-  size_t sent = 0;
-  while (sent < len) {
-    ssize_t n = write(fd, (const char *)buf + sent, len - sent);
-    if (n <= 0) {
-      return false;
-    }
-
-    sent += n;
-  }
-
-  return true;
+  _exit(0);
 }
 
 static bool adb_okay(int fd) {
@@ -227,7 +216,7 @@ static void setup_abs(int fd, uint16_t code, int32_t min, int32_t max,
 }
 
 int create_uinput_device(void) {
-  int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+  int fd = open("/dev/uinput", O_RDWR | O_NONBLOCK);
   if (fd < 0) {
     perror("Failed to open /dev/uinput");
     return -1;
@@ -255,18 +244,59 @@ int create_uinput_device(void) {
     setup_abs(fd, axes[i].code, axes[i].min, axes[i].max, axes[i].flat);
   }
 
+  ioctl(fd, UI_SET_EVBIT, EV_FF);
+  ioctl(fd, UI_SET_FFBIT, FF_RUMBLE);
+
   ioctl(fd, UI_SET_EVBIT, EV_SYN);
 
   struct uinput_setup usetup = {
-      .id = {.bustype = BUS_USB, .vendor = 0x05ac, .product = 0x0223},
-      .name = "Forwarded Gamepad",
+      .id = {.bustype = BUS_USB, .vendor = 0x1234, .product = 0x5678},
+      .name = "ctrlcpy",
+      .ff_effects_max = MAX_RUMBLE_EFFECTS,
   };
 
   if (ioctl(fd, UI_DEV_SETUP, &usetup) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
     close(fd);
     return -1;
   }
+
   return fd;
+}
+
+bool handle_uinput_event(Effect effects_table[MAX_RUMBLE_EFFECTS]) {
+  static const Effect cancel = {.weak = 0, .strong = 0};
+  struct input_event ev;
+  read(uinput_fd, &ev, sizeof(ev));
+
+  switch (ev.type) {
+  case EV_UINPUT:
+    switch (ev.code) {
+    case UI_FF_UPLOAD:
+      struct uinput_ff_upload upload = {.request_id = (unsigned)ev.value};
+      ioctl(uinput_fd, UI_BEGIN_FF_UPLOAD, &upload);
+      effects_table[upload.effect.id] = (Effect){
+          .weak = upload.effect.u.rumble.weak_magnitude,
+          .strong = upload.effect.u.rumble.strong_magnitude,
+      };
+      upload.retval = 0;
+      ioctl(uinput_fd, UI_END_FF_UPLOAD, &upload);
+      break;
+    case UI_FF_ERASE:
+      struct uinput_ff_erase erase = {.request_id = (unsigned)ev.value};
+      ioctl(uinput_fd, UI_BEGIN_FF_ERASE, &erase);
+      erase.retval = 0;
+      ioctl(uinput_fd, UI_END_FF_ERASE, &erase);
+      break;
+    }
+    break;
+  case EV_FF:
+    const Effect *effect = ev.value == 0 ? &cancel : &effects_table[ev.code];
+    if (!write_all(grabber_sock, effect, sizeof(Effect))) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 int main(void) {
@@ -277,23 +307,37 @@ int main(void) {
     return EXIT_FAILURE;
   }
 
-  if (!adb_push(LOCAL_BIN, REMOTE_BIN, 0755)) {
-    fprintf(stderr, "Failed to push grabber binary\n");
+  char mkdir_cmd[128];
+  snprintf(mkdir_cmd, sizeof(mkdir_cmd), "mkdir -p %s", REMOTE_PATH);
+  if (adb_exec(mkdir_cmd, true) < 0) {
+    fprintf(stderr, "Failed to create remote directory: %s\n", REMOTE_PATH);
     cleanup_and_exit(1);
   }
 
+  char remote_grabber[128];
+  char remote_rumble[128];
+  snprintf(remote_grabber, sizeof(remote_grabber), "%s/%s", REMOTE_PATH,
+           GRABBER);
+  snprintf(remote_rumble, sizeof(remote_rumble), "%s/%s", REMOTE_PATH, RUMBLE);
+
+  if (!adb_push(GRABBER, remote_grabber, 0755) ||
+      !adb_push(RUMBLE, remote_rumble, 0444)) {
+    fprintf(stderr, "Failed to push files to %s\n", REMOTE_PATH);
+    cleanup_and_exit(1);
+  }
   adb_exec("cmd display power-off 0", true);
 
   char run_cmd[128];
-  snprintf(run_cmd, sizeof(run_cmd), "%s %s", REMOTE_BIN, SOCKET_NAME);
-  grabber_proc_fd = adb_exec(run_cmd, false);
-  if (grabber_proc_fd < 0) {
+  snprintf(run_cmd, sizeof(run_cmd), "%s/%s %s %s", REMOTE_PATH, GRABBER,
+           SOCKET_NAME, RUMBLE);
+  grabber_fd = adb_exec(run_cmd, false);
+  if (grabber_fd < 0) {
     fprintf(stderr, "Failed to spawn grabber process on phone\n");
     cleanup_and_exit(1);
   }
 
   char ready_buf[128];
-  ssize_t rlen = read(grabber_proc_fd, ready_buf, sizeof(ready_buf) - 1);
+  ssize_t rlen = read(grabber_fd, ready_buf, sizeof(ready_buf) - 1);
   if (rlen <= 0 || strstr(ready_buf, "READY") == nullptr) {
     ready_buf[rlen > 0 ? rlen : 0] = '\0';
     fprintf(stderr, "Grabber failed to start: %s\n", ready_buf);
@@ -302,16 +346,52 @@ int main(void) {
 
   char sock_service[64];
   snprintf(sock_service, sizeof(sock_service), "localabstract:%s", SOCKET_NAME);
-  data_sock = adb_open(sock_service);
-  if (data_sock < 0) {
+  grabber_sock = adb_open(sock_service);
+  if (grabber_sock < 0) {
     fprintf(stderr, "Failed to connect to socket: %s\n", sock_service);
     cleanup_and_exit(1);
   }
 
-  struct input_event ev;
-  while (read_all(data_sock, &ev, sizeof(ev))) {
-    if (!write_all(uinput_fd, &ev, sizeof(ev))) {
-      perror("Failed to forward input_event to uinput");
+  struct pollfd fds[] = {
+      {.fd = grabber_sock, .events = POLLIN},
+      {.fd = uinput_fd, .events = POLLIN},
+      {.fd = grabber_fd, .events = POLLIN},
+  };
+
+  Effect effects_table[MAX_RUMBLE_EFFECTS];
+  while (poll(fds, sizeof(fds) / sizeof(fds[0]), -1) > 0) {
+    if (fds[0].revents & POLLIN) {
+      struct input_event ev[64];
+      ssize_t n = read(grabber_sock, ev, sizeof(ev));
+      if (n <= 0) {
+        perror("failed to read input_event from grabber");
+        break;
+      }
+
+      if (!write_all(uinput_fd, ev, (size_t)n)) {
+        perror("failed to forward input_event to uinput");
+        break;
+      }
+    }
+
+    if (fds[1].revents & POLLIN) {
+      if (!handle_uinput_event(effects_table)) {
+        break;
+      }
+    }
+
+    if (fds[2].revents & POLLIN) {
+      char err_buf[256];
+      ssize_t n = read(grabber_fd, err_buf, sizeof(err_buf));
+      if (n > 0) {
+        write(STDERR_FILENO, err_buf, (size_t)n);
+      } else {
+        fds[2].fd = -1;
+      }
+    }
+
+    if ((fds[0].revents | fds[1].revents | fds[2].revents) &
+        (POLLERR | POLLHUP | POLLNVAL)) {
       break;
     }
   }

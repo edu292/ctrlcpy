@@ -1,6 +1,6 @@
 # CTRLCPY
 
-Low-latency controller relay from an Android phone to a Linux PC over ADB. 
+Low-latency controller relay from an Android phone to a Linux PC over ADB.
 
 No APK installation required. Minimal overhead, automatic controller discovery, and zero display power draw.
 
@@ -9,7 +9,8 @@ No APK installation required. Minimal overhead, automatic controller discovery, 
 ## Features
 
 * **Zero Android Install:** Pushes a lightweight standalone ELF binary to `/data/local/tmp` on launch. No sideloading, no background APK services.
-* **Low Latency & Minimal CPU Overhead:** Reads raw Linux `evdev` events directly on the device and streams them over a dedicated `TCP_NODELAY` socket to a virtual Linux `/dev/uinput` gamepad.
+- **Low Latency & Minimal CPU Overhead:** Reads raw Linux `evdev` events directly on the device and streams them over a dedicated `localabstract:ctrlcpy` socket to a virtual Linux `/dev/uinput` gamepad.
+- **Haptic Feedback (Rumble):** Forwards host `EV_FF` / `FF_RUMBLE` events back to the Android device via `app_process` (`rumble.jar`) and `vibrator_manager`.
 * **Power Efficient:** Automatically turns the phone's physical display off via ADB while keeping the controller poll loop active.
 * **Autonomous Controller Detection:** Scans `/dev/input/event*` nodes dynamically on the phone. Filters out touchscreens and volume keys to attach to your gamepad automatically (Bluetooth or USB-C telescopic grips like GameSir, Kishi, or Backbone).
 * **Linux Host Native:** The Lord's operating system.
@@ -84,7 +85,7 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 
 Download the prebuilt host and target binaries from the **Releases** page:
 
-1. Extract `ctrlcpy` (host) and `grabber` (Android target) into the same directory.
+1. Extract `ctrlcpy` (host), `grabber` (Android target), and `rumble.jar` (Android haptic stub) into the same directory.
 2. Make the host executable:
 ```bash
 chmod +x ctrlcpy
@@ -118,7 +119,16 @@ $ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-androi
 gcc -std=c23 -O3 ctrlcpy.c -o ctrlcpy
 ```
 
-Make sure the compiled `grabber` binary sits in the same working directory as `ctrlcpy` when running so it can be pushed automatically.
+
+#### 3. Compile the Rumble Stub
+
+Requires a JDK and the Android SDK (`android.jar` + `d8` build tool):
+
+```bash
+javac --release 17 -cp /opt/android-sdk/platforms/android-37.2/android.jar Rumble.java
+/opt/android-sdk/build-tools/37.0.0/d8 Rumble.class --output rumble.jar
+```
+Make sure both `grabber` and `rumble.jar` sit in the same working directory as `ctrlcpy` when running so they can be pushed automatically.
 
 ---
 
@@ -134,10 +144,10 @@ Make sure the compiled `grabber` binary sits in the same working directory as `c
 
 `ctrlcpy` will:
 
-* Push `grabber` to `/data/local/tmp/grabber` with executable permissions.
-* Setup ADB port forwarding on port `12345`.
+* Push `grabber` and `rumble.jar` to `/data/local/tmp/ctrlcpy`.
+- Connect over ADB `localabstract:ctrlcpy`.
 * Power down the phone screen.
-* Scan and lock onto the controller node.
-* Create a virtual gamepad on your Linux machine and stream inputs.
+- Scan and lock onto the controller node and spawn `Rumble` via `app_process`.
+- Create a virtual gamepad with `FF_RUMBLE` support on your Linux machine and stream inputs.
 
 Press `Ctrl+C` to quit. The host cleans up the uinput device, terminates the remote grabber, and releases exclusive controller access.

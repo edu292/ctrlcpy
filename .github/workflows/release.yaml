@@ -14,43 +14,33 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Set up Java
-        uses: actions/setup-java@v5
         with:
-          distribution: 'temurin'
-          java-version: '26'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: platforms;android-37.2 build-tools;37.0.0
-
-      - name: Build rumble.jar
-        run: |
-          sdkmanager "platforms;android-37.2" "build-tools;37.0.0"
-          javac --release 26 -cp "$ANDROID_HOME/platforms/android-37.2/android.jar" Rumble.java
-          "$ANDROID_HOME/build-tools/37.0.0/d8" Rumble.class --output rumble.jar
+          fetch-depth: 0
 
       - name: Set up NDK
         uses: nttld/setup-ndk@v1
         with:
-          ndk-version: r26b
+          ndk-version: r30
 
-      - name: Build Android grabber
+      - name: Install GCC 14
         run: |
-          $ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang \
-            -std=c23 -O3 -s grabber.c -o grabber
+          sudo apt-get update
+          sudo apt-get install -y gcc-14
 
-      - name: Build Host
+      - name: Build binaries
+        env:
+          CC: gcc-14
+          ANDROID_NDK_HOME: /opt/hostedtoolcache/ndk/r30/x64
         run: |
-          sudo apt-get update && sudo apt-get install -y gcc-14
-          gcc-14 -std=c23 -O3 ctrlcpy.c -o ctrlcpy
+          chmod +x build.sh
+          ./build.sh
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ github.ref_name }}" ctrlcpy grabber rumble.jar \
-            --title "Release ${{ github.ref_name }}" \
-            --generate-notes
+          TAG="${{ github.ref_name }}"
+          TAG_MSG="$(git tag -l --format='%(contents)' "$TAG")"
+          gh release create "$TAG" ctrlcpy grabber \
+            --title "$TAG" \
+            --notes "$TAG_MSG"

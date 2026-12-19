@@ -3,6 +3,7 @@
 #include <linux/input.h>
 #include <linux/uinput.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stddef.h>
@@ -11,7 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <sys/poll.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -25,9 +25,8 @@
 #endif
 
 constexpr char SOCKET_NAME[] = "ctrlcpy";
-constexpr char REMOTE_PATH[] = "/data/local/tmp/ctrlcpy";
+constexpr char REMOTE_PATH[] = "/data/local/tmp";
 constexpr char GRABBER[] = "grabber";
-constexpr char RUMBLE[] = "rumble.jar";
 constexpr size_t MAX_RUMBLE_EFFECTS = 16;
 
 static int uinput_fd = -1;
@@ -105,6 +104,8 @@ static int adb_open(const char *service) {
   if (fd < 0) {
     return -1;
   }
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
   struct sockaddr_in addr = {
       .sin_family = AF_INET,
@@ -307,32 +308,21 @@ int main(void) {
     return EXIT_FAILURE;
   }
 
-  char mkdir_cmd[128];
-  snprintf(mkdir_cmd, sizeof(mkdir_cmd), "mkdir -p %s", REMOTE_PATH);
-  if (adb_exec(mkdir_cmd, true) < 0) {
-    fprintf(stderr, "Failed to create remote directory: %s\n", REMOTE_PATH);
-    cleanup_and_exit(1);
-  }
-
   char remote_grabber[128];
-  char remote_rumble[128];
   snprintf(remote_grabber, sizeof(remote_grabber), "%s/%s", REMOTE_PATH,
            GRABBER);
-  snprintf(remote_rumble, sizeof(remote_rumble), "%s/%s", REMOTE_PATH, RUMBLE);
 
-  if (!adb_push(GRABBER, remote_grabber, 0755) ||
-      !adb_push(RUMBLE, remote_rumble, 0444)) {
-    fprintf(stderr, "Failed to push files to %s\n", REMOTE_PATH);
+  if (!adb_push(GRABBER, remote_grabber, 0755)) {
+    fprintf(stderr, "Failed to push grabber");
     cleanup_and_exit(1);
   }
-  adb_exec("cmd display power-off 0", true);
 
   char run_cmd[128];
-  snprintf(run_cmd, sizeof(run_cmd), "%s/%s %s %s", REMOTE_PATH, GRABBER,
-           SOCKET_NAME, RUMBLE);
+  snprintf(run_cmd, sizeof(run_cmd), "%s/%s %s", REMOTE_PATH, GRABBER,
+           SOCKET_NAME);
   grabber_fd = adb_exec(run_cmd, false);
   if (grabber_fd < 0) {
-    fprintf(stderr, "Failed to spawn grabber process on phone\n");
+    fprintf(stderr, "Failed to spawn grabber process\n");
     cleanup_and_exit(1);
   }
 
